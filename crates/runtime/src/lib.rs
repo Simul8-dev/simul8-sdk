@@ -290,6 +290,36 @@ pub async fn ensure_enabled(
     }
 }
 
+/// The safety interlock for a protocol endpoint (design §4.4, invariant 2).
+///
+/// A simulator answers **only** where an operator enabled it for the
+/// environment AND the environment opted in by configuring it. Otherwise it
+/// refuses with 503 `simulator_disabled` rather than pretending to succeed,
+/// so an environment that configures no simulator uses the real outside party
+/// or fails exactly as it does today.
+///
+/// # Errors
+///
+/// 503 with `simulator_disabled` when the environment has not opted in or the
+/// simulator is disabled.
+pub async fn gate_protocol(
+    state: &SimulatorState,
+    env_id: Uuid,
+    simulator: &str,
+) -> Result<(), (StatusCode, String)> {
+    // The environment must have opted in (configured this family).
+    match active_opt_in(state, env_id).await {
+        Some(_) => {}
+        None => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("simulator_disabled: no provider configuration for this environment ({simulator})"),
+            ));
+        }
+    }
+    ensure_enabled(state, env_id, simulator).await
+}
+
 /// The scenario currently active for one simulator in one environment.
 ///
 /// Reads the cache first; the cache is filled at boot and refreshed when
