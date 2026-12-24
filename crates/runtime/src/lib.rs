@@ -1101,8 +1101,12 @@ where
     S: HasSimulatorState + Clone + Send + Sync + 'static,
 {
     use axum::routing::{get, post};
+    // `/v1/health` is NOT registered here: every family service (and the
+    // control plane) mounts its own `crate::handlers::health`, which reports
+    // its own service identity. Registering it here as well made the router
+    // panic at boot with "Overlapping method route. Handler for `GET
+    // /v1/health` already exists".
     router
-        .route("/v1/health", get(health))
         .route("/v1/simulators", get(list_simulators::<S>))
         .route(
             "/v1/simulators/{simulator}/enable",
