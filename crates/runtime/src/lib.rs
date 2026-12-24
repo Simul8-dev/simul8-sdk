@@ -477,13 +477,26 @@ pub async fn active_opt_in(state: &SimulatorState, env_id: Uuid) -> Option<Provi
 /// `GET /v1/provider-config` and console read. A control-plane outage at boot
 /// is logged, never fatal: the family's enabled rows are the gate authority.
 pub async fn boot_load_opt_in(state: &SimulatorState, env_id: Option<Uuid>) {
-    let Some(env_id) = env_id else {
-        return;
-    };
+    let env_id = env_id.unwrap_or_else(|| own_env_id(state.config.service_type));
     if let Err((status, msg)) = refresh_opt_in(state, env_id).await {
         tracing::warn!(%status, %msg, "simul8: opt-in not loaded at boot (control plane unreachable)");
     }
     spawn_opt_in_watcher(state.clone(), Some(env_id));
+}
+
+/// The tenant environment this process answers for, resolved the way MemBus
+/// does (`{SERVICE_SLUG_UPPER}_ENV_ID` -> `SENTIN8_ENV_ID` ->
+/// `sentin8_config::SYSTEM_ENV_ID`).
+///
+/// A family service is enrolled into the environment it serves, so the
+/// fallback chain keeps the opt-in load working whether the deployment names
+/// the service's own variable or only the platform-wide one.
+pub fn own_env_id(service_type: &str) -> Uuid {
+    let slug = service_type.to_ascii_uppercase().replace([':', '-'], "_");
+    let raw = std::env::var(format!("{slug}_ENV_ID"))
+        .or_else(|_| std::env::var("SENTIN8_ENV_ID"))
+        .unwrap_or_else(|_| sentin8::config::SYSTEM_ENV_ID.to_string());
+    Uuid::parse_str(raw.trim()).unwrap_or(sentin8::config::SYSTEM_ENV_ID)
 }
 
 /// The consumer group the opt-in watcher reads under.
