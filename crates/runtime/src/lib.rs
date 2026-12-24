@@ -103,6 +103,23 @@ impl sentin8::shield::admin::HasPolicyAdmin for SimulatorState {
     }
 }
 
+/// A family service's state, exposing the shared simulator runtime.
+///
+/// A family that needs its own state (a modem, a listener handle) keeps it in
+/// its own struct and implements this trait; the shared management handlers
+/// are generic over it, the same way the Shield admin handlers are generic
+/// over [`sentin8::shield::admin::HasPolicyAdmin`].
+pub trait HasSimulatorState {
+    /// The shared simulator runtime state.
+    fn simulator_state(&self) -> &SimulatorState;
+}
+
+impl HasSimulatorState for SimulatorState {
+    fn simulator_state(&self) -> &SimulatorState {
+        self
+    }
+}
+
 // ── Authentication and tenant resolution ───────────────────────────────────
 
 /// Verify the caller: certificate first (platform machine identity), bearer
@@ -522,11 +539,12 @@ pub async fn health() -> Json<Value> {
 /// # Errors
 ///
 /// 401 unauthenticated, 403 missing scope, 502 database failure.
-pub async fn list_simulators(
-    State(state): State<SimulatorState>,
+pub async fn list_simulators<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
     Query(q): Query<TargetEnvQuery>,
 ) -> Result<Json<Vec<SimulatorRecord>>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let _ = q;
@@ -562,12 +580,13 @@ pub async fn list_simulators(
 /// # Errors
 ///
 /// 401/403 authorization, 404 unknown scenario, 502 database failure.
-pub async fn activate_scenario(
-    State(state): State<SimulatorState>,
+pub async fn activate_scenario<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
     Path(scenario_id): Path<Uuid>,
     Json(req): Json<ActivateScenarioRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let action = format!("{}:simulator:write", state.config.service_type);
@@ -659,12 +678,13 @@ pub async fn activate_scenario(
 /// # Errors
 ///
 /// 401/403 authorization, 502 database failure.
-pub async fn set_simulator_enabled(
-    State(state): State<SimulatorState>,
+pub async fn set_simulator_enabled<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
     Path(simulator): Path<String>,
     enabled: bool,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let action = format!("{}:simulator:write", state.config.service_type);
@@ -703,10 +723,11 @@ pub async fn set_simulator_enabled(
 /// # Errors
 ///
 /// 401/403 authorization, 502 database failure.
-pub async fn list_runs(
-    State(state): State<SimulatorState>,
+pub async fn list_runs<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RunRecord>>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
@@ -759,11 +780,12 @@ pub async fn list_runs(
 /// # Errors
 ///
 /// 401/403 authorization, 404 unknown page.
-pub async fn admin_ui_page(
-    State(state): State<SimulatorState>,
+pub async fn admin_ui_page<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
     Path(page): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let _env_id = resolve_env(&headers, &a)?;
 
@@ -829,11 +851,12 @@ pub async fn admin_ui_page(
 /// # Errors
 ///
 /// 401/403 authorization, 404 unknown resource, 502 database failure.
-pub async fn admin_rows(
-    State(state): State<SimulatorState>,
+pub async fn admin_rows<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
     Path(resource): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let resource = resource.replace('_', "-");
@@ -880,10 +903,11 @@ pub async fn admin_rows(
 /// # Errors
 ///
 /// 401/403 authorization, 502 database failure.
-pub async fn reset_env(
-    State(state): State<SimulatorState>,
+pub async fn reset_env<S: HasSimulatorState>(
+    State(st): State<S>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let state = st.simulator_state();
     let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
     let env_id = resolve_env(&headers, &a)?;
     let action = format!("{}:simulator:write", state.config.service_type);
@@ -940,23 +964,30 @@ pub async fn reset_env(
 }
 
 /// The generic management routes every family service mounts.
-pub fn management_routes(
-    router: axum::Router<SimulatorState>,
-) -> axum::Router<SimulatorState> {
+pub fn management_routes<S>(router: axum::Router<S>) -> axum::Router<S>
+where
+    S: HasSimulatorState + Clone + Send + Sync + 'static,
+{
     use axum::routing::{get, post};
     router
         .route("/v1/health", get(health))
-        .route("/v1/simulators", get(list_simulators))
-        .route("/v1/simulators/{simulator}/enable", post(enable_simulator))
+        .route("/v1/simulators", get(list_simulators::<S>))
+        .route(
+            "/v1/simulators/{simulator}/enable",
+            post(enable_simulator::<S>),
+        )
         .route(
             "/v1/simulators/{simulator}/disable",
-            post(disable_simulator),
+            post(disable_simulator::<S>),
         )
-        .route("/v1/scenarios/{id}/activate", post(activate_scenario))
-        .route("/v1/runs", get(list_runs))
-        .route("/v1/reset", post(reset_env))
-        .route("/v1/admin/ui/{page}", get(admin_ui_page))
-        .route("/v1/admin/{resource}", get(admin_rows))
+        .route(
+            "/v1/scenarios/{id}/activate",
+            post(activate_scenario::<S>),
+        )
+        .route("/v1/runs", get(list_runs::<S>))
+        .route("/v1/reset", post(reset_env::<S>))
+        .route("/v1/admin/ui/{page}", get(admin_ui_page::<S>))
+        .route("/v1/admin/{resource}", get(admin_rows::<S>))
 }
 
 /// `POST /v1/simulators/{simulator}/enable`.
@@ -964,8 +995,8 @@ pub fn management_routes(
 /// # Errors
 ///
 /// Propagates authorization or database failures.
-pub async fn enable_simulator(
-    state: State<SimulatorState>,
+pub async fn enable_simulator<S: HasSimulatorState>(
+    state: State<S>,
     headers: HeaderMap,
     simulator: Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
@@ -977,8 +1008,8 @@ pub async fn enable_simulator(
 /// # Errors
 ///
 /// Propagates authorization or database failures.
-pub async fn disable_simulator(
-    state: State<SimulatorState>,
+pub async fn disable_simulator<S: HasSimulatorState>(
+    state: State<S>,
     headers: HeaderMap,
     simulator: Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
