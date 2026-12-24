@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+# SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+# SPDX-FileCopyrightText: Copyright Contributors to the Simul8:SDK
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "simul8-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Simul8 shared simulator runtime - state, auth, tenant context, scenario cache, safety interlock, admin surface"
+
+[lib]
+name = "simul8_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+sentin8.workspace = true
+simul8-contracts.workspace = true
+simul8-admin-ui.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+sqlx.workspace = true

@@ -1,0 +1,892 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Simul8:SDK
+// SPDX-License-Identifier: Apache-2.0
+
+//! # Simul8 shared simulator runtime
+//!
+//! Every Simul8 family service is built from the same skeleton: a state
+//! struct, certificate-first authentication, the tenant-context transaction,
+//! the scenario cache fed by MemBus, the run recorder, the safety interlock,
+//! and the operator's management endpoints (simulators, scenarios, runs,
+//! enable/disable, reset, admin UI).
+//!
+//! **The management surface is operator-only.** No consuming service calls it.
+//! A simulator stands in at the outside party's own address and protocol; the
+//! only callers of these endpoints are the Simul8 console and Sentin8:Dash,
+//! through Sentin8:BFF.
+//!
+//! The family service supplies its protocol handlers, its scene scripts, and
+//! its registration data - the skeleton itself lives here so it is written
+//! once and cannot drift between services.
+//!
+//! Design reference: `simul8/DESIGN.md` section 2.1 and section 4.
+
+#![deny(missing_docs)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use simul8_contracts::{
+    ActivateScenarioRequest, RunRecord, Scenario, SimulatorFamily, SimulatorRecord, STREAM_FAMILY,
+};
+
+// ── Configuration ──────────────────────────────────────────────────────────
+
+/// One family service's static configuration.
+#[derive(Debug, Clone)]
+pub struct SimulatorConfig {
+    /// The canonical colon identity, e.g. `simul8:mobile`.
+    pub service_type: &'static str,
+    /// The family enum.
+    pub family: SimulatorFamily,
+    /// The simulator ids this family owns, e.g. `["gsm-modem", "smsc"]`.
+    pub simulators: &'static [&'static str],
+    /// The schema this family owns (e.g. `controls`, `mobile`).
+    pub schema: &'static str,
+}
+
+impl SimulatorConfig {
+    /// Build the config for a family service.
+    #[must_use]
+    pub fn new(
+        service_type: &'static str,
+        family: SimulatorFamily,
+        simulators: &'static [&'static str],
+        schema: &'static str,
+    ) -> Self {
+        Self {
+            service_type,
+            family,
+            simulators,
+            schema,
+        }
+    }
+}
+
+// ── State ──────────────────────────────────────────────────────────────────
+
+/// The shared service state every family service uses.
+#[derive(Clone)]
+pub struct SimulatorState {
+    /// The family service configuration.
+    pub config: Arc<SimulatorConfig>,
+    /// The capped pool, owned by the shell.
+    pub pool: PgPool,
+    /// The shell config, for token verification.
+    pub shell_config: Arc<sentin8::shell::ShellConfig>,
+    /// The workload registry for the certificate-first path.
+    pub workload_registry: sentin8::auth::workload_registry::WorkloadMap,
+    /// The Shield policy engine.
+    pub policy: Arc<sentin8::shield::PolicyEngine>,
+    /// The shared policy admin surface.
+    pub admin: sentin8::shield::admin::SharedAdminState,
+    /// The scenario cache, refreshed on activation (never on the request path).
+    pub scenarios: Arc<tokio::sync::RwLock<HashMap<(Uuid, String), Scenario>>>,
+}
+
+impl sentin8::shield::admin::HasPolicyAdmin for SimulatorState {
+    fn policy_admin(&self) -> &sentin8::shield::admin::SharedAdminState {
+        &self.admin
+    }
+}
+
+// ── Authentication and tenant resolution ───────────────────────────────────
+
+/// Verify the caller: certificate first (platform machine identity), bearer
+/// token second.
+///
+/// A failed certificate identity never falls back to the bearer path - the
+/// workload could not authenticate, and a fallback would only produce a
+/// confusing 401 later.
+///
+/// # Errors
+///
+/// 401 when neither path authenticates, and when a certificate workload is
+/// not enrolled or is disabled.
+pub async fn verify_caller(
+    registry: &sentin8::auth::workload_registry::WorkloadMap,
+    shell_config: &sentin8::shell::ShellConfig,
+    headers: &HeaderMap,
+) -> Result<sentin8::auth::client::AuthContext, (StatusCode, String)> {
+    let subject = headers
+        .get("x-sentin8-client-cert-subject")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty());
+
+    let Some(subject) = subject else {
+        return sentin8::shell::verify_token(shell_config, headers).await;
+    };
+    let Some(workload) = subject.strip_prefix("m2m-").filter(|w| !w.is_empty()) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            format!("certificate CN '{subject}' is not a platform workload identity"),
+        ));
+    };
+    let Some(rec) = registry.get(workload).await else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            format!("workload '{workload}' is not enrolled"),
+        ));
+    };
+    if !rec.enabled {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            format!("workload '{workload}' is disabled"),
+        ));
+    }
+
+    let identity = sentin8::auth::client::WorkloadIdentity {
+        workload: workload.to_string(),
+        scopes: rec.scopes.clone(),
+        vertical: Some(rec.vertical.clone()),
+        service_type: Some(rec.service_type.clone()),
+        thumbprint: headers
+            .get("x-sentin8-client-cert-thumbprint")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+    };
+    Ok(sentin8::auth::client::AuthContext::from_workload(identity, None))
+}
+
+/// Resolve the target environment for a request.
+///
+/// A certificate-authenticated platform workload may name a tenant through
+/// `x-sentin8-target-env-id` (the platform tenancy contract); a bearer caller
+/// is confined to the token's own environment.
+///
+/// # Errors
+///
+/// 400 when a workload supplies a malformed target environment id.
+pub fn resolve_env(
+    headers: &HeaderMap,
+    a: &sentin8::auth::client::AuthContext,
+) -> Result<Uuid, (StatusCode, String)> {
+    if a.workload.is_some() {
+        if let Some(env) = headers
+            .get("x-sentin8-target-env-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Uuid::parse_str(env).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "x-sentin8-target-env-id is not a UUID".to_string(),
+                )
+            });
+        }
+    }
+    Ok(a.env_id())
+}
+
+/// Begin a transaction with the tenant RLS context set on the same
+/// connection (the context is transaction-local - `simul8/DESIGN.md` §5).
+///
+/// # Errors
+///
+/// Propagates a database failure.
+pub async fn begin_tenant_tx(
+    pool: &PgPool,
+    env_id: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, (StatusCode, String)> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    sqlx::query("SELECT sentin8_set_tenant_context($1)")
+        .bind(env_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    Ok(tx)
+}
+
+/// Map a database error to an HTTP error (the cause is logged, not dropped).
+pub fn db_err(e: sqlx::Error) -> (StatusCode, String) {
+    tracing::error!(error = %e, "simul8 database error");
+    (StatusCode::INTERNAL_SERVER_ERROR, "database error".to_string())
+}
+
+/// Map an outbox error to an HTTP error (the cause is logged, not dropped).
+pub fn outbox_err(e: sentin8::bus::outbox::OutboxError) -> (StatusCode, String) {
+    tracing::error!(error = %e, "simul8 outbox error");
+    (StatusCode::INTERNAL_SERVER_ERROR, "outbox error".to_string())
+}
+
+// ── Safety interlock and scenario cache ────────────────────────────────────
+
+/// Refuse an interaction when the simulator is not enabled in the environment.
+///
+/// A disabled simulator refuses with a typed 503 and never pretends to
+/// succeed (`simul8/DESIGN.md` §4.4, invariant 2).
+///
+/// # Errors
+///
+/// 503 with `simulator_disabled` when the simulator is not enabled.
+pub async fn ensure_enabled(
+    state: &SimulatorState,
+    env_id: Uuid,
+    simulator: &str,
+) -> Result<(), (StatusCode, String)> {
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let enabled: Option<bool> = sqlx::query_scalar(&format!(
+        "SELECT enabled FROM {}.simulators WHERE env_id = $1 AND simulator = $2",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .bind(simulator)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = tx.commit().await;
+
+    if enabled.unwrap_or(false) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("simulator_disabled: {simulator} is not enabled in this environment"),
+        ))
+    }
+}
+
+/// The scenario currently active for one simulator in one environment.
+///
+/// Reads the cache first; the cache is filled at boot and refreshed when
+/// `simul8:control` activates a scenario, so this is never a network call on
+/// the request path.
+pub async fn active_scenario(
+    state: &SimulatorState,
+    env_id: Uuid,
+    simulator: &str,
+) -> Option<Scenario> {
+    state
+        .scenarios
+        .read()
+        .await
+        .get(&(env_id, simulator.to_string()))
+        .cloned()
+}
+
+/// Refresh one entry of the scenario cache from the database.
+///
+/// Called at boot and after a scenario activation; the control plane is never
+/// on the request path.
+///
+/// # Errors
+///
+/// Propagates a database failure or an unknown-family error.
+pub async fn refresh_scenario_cache(
+    state: &SimulatorState,
+    env_id: Uuid,
+    simulator: &str,
+) -> Result<(), (StatusCode, String)> {
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let row: Option<(Uuid, String, String, String, Value)> = sqlx::query_as(&format!(
+        "SELECT id, family, simulator, name, script FROM {}.scenarios \
+         WHERE env_id = $1 AND simulator = $2 AND active = true \
+         ORDER BY activated_at DESC NULLS LAST LIMIT 1",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .bind(simulator)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = tx.commit().await;
+
+    let mut cache = state.scenarios.write().await;
+    match row {
+        Some((id, family, simulator, name, script)) => {
+            let parsed_family = SimulatorFamily::parse(&family).unwrap_or(state.config.family);
+            cache.insert(
+                (env_id, simulator.clone()),
+                Scenario {
+                    id,
+                    family: parsed_family,
+                    simulator,
+                    name,
+                    description: String::new(),
+                    script,
+                },
+            );
+        }
+        None => {
+            cache.remove(&(env_id, simulator.to_string()));
+        }
+    }
+    Ok(())
+}
+
+// ── Run recording and audit ────────────────────────────────────────────────
+
+/// Record one simulated interaction (the message log row) in the family's
+/// schema and journal it.
+///
+/// The row is the evidence that a simulated answer happened, and it is always
+/// written - `simul8/DESIGN.md` §4.4, invariant 3.
+///
+/// # Errors
+///
+/// Propagates a database failure.
+pub async fn record_run(
+    state: &SimulatorState,
+    env_id: Uuid,
+    simulator: &str,
+    scenario: Option<String>,
+    request: &Value,
+    response: &Value,
+    outcome: &str,
+) -> Result<Uuid, (StatusCode, String)> {
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let id: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO {}.runs (env_id, simulator, scenario, request, response, outcome) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .bind(simulator)
+    .bind(&scenario)
+    .bind(request)
+    .bind(response)
+    .bind(outcome)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    let _ = sqlx::query(&format!(
+        "INSERT INTO {}.audit_journal (env_id, action, target_resource_type, \
+         target_resource_id, details) VALUES ($1, $2, $3, $4, $5)",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .bind(format!("{}:simulated", state.config.service_type))
+    .bind("run")
+    .bind(id.to_string())
+    .bind(serde_json::json!({
+        "simulator": simulator,
+        "scenario": scenario,
+        "outcome": outcome,
+    }))
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(id)
+}
+
+// ── Management surface (shared by every family) ────────────────────────────
+
+/// Query parameter: target environment for a cross-env management read.
+#[derive(Debug, Deserialize, Default, utoipa::IntoParams, utoipa::ToSchema)]
+pub struct TargetEnvQuery {
+    /// Target environment for a cross-env read.
+    #[serde(default)]
+    pub target_env_id: Option<String>,
+}
+
+/// `GET /v1/health` - liveness probe.
+///
+/// # Errors
+///
+/// None; returns the live shape.
+pub async fn health() -> Json<Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "simul8",
+        "version": sentin8::build_info::id(),
+        "build": sentin8::build_info::build_hash(),
+    }))
+}
+
+/// `GET /v1/simulators` - the family's simulators and their enabled state.
+///
+/// # Errors
+///
+/// 401 unauthenticated, 403 missing scope, 502 database failure.
+pub async fn list_simulators(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+    Query(q): Query<TargetEnvQuery>,
+) -> Result<Json<Vec<SimulatorRecord>>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let _ = q;
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let rows: Vec<(Uuid, String, String, bool, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT id, simulator, family, enabled, active_scenario FROM {}.simulators \
+         WHERE env_id = $1 ORDER BY family, simulator",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = tx.commit().await;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, simulator, family, enabled, active_scenario)| SimulatorRecord {
+                id,
+                env_id,
+                family: SimulatorFamily::parse(&family).unwrap_or(state.config.family),
+                simulator,
+                enabled,
+                active_scenario,
+            })
+            .collect(),
+    ))
+}
+
+/// `POST /v1/scenarios/{id}/activate` - activate a scenario for this
+/// environment, then refresh the cache and emit the event.
+///
+/// # Errors
+///
+/// 401/403 authorization, 404 unknown scenario, 502 database failure.
+pub async fn activate_scenario(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+    Path(scenario_id): Path<Uuid>,
+    Json(req): Json<ActivateScenarioRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let action = format!("{}:simulator:write", state.config.service_type);
+    sentin8::shield::runtime::require_policy(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new(&action),
+    )
+    .await?;
+
+    // The scenario must be deterministic before it can be activated.
+    let script: Option<Value> = {
+        let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+        let row: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT script FROM {}.scenarios WHERE id = $1 AND env_id = $2",
+            state.config.schema
+        ))
+        .bind(scenario_id)
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let _ = tx.commit().await;
+        row
+    };
+    let script = script.ok_or((
+        StatusCode::NOT_FOUND,
+        format!("scenario {scenario_id} not found in this environment"),
+    ))?;
+    if let Err(path) = simul8_contracts::validate_deterministic(&script) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("scenario is not deterministic: {path}"),
+        ));
+    }
+
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let updated = sqlx::query(&format!(
+        "UPDATE {0}.scenarios SET active = (id = $1), activated_at = CASE WHEN id = $1 \
+         THEN now() ELSE activated_at END WHERE env_id = $2 AND simulator = $3",
+        state.config.schema
+    ))
+    .bind(scenario_id)
+    .bind(env_id)
+    .bind(&req.simulator)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = updated;
+
+    sqlx::query(&format!(
+        "UPDATE {}.simulators SET active_scenario = $1, updated_at = now() \
+         WHERE env_id = $2 AND simulator = $3",
+        state.config.schema
+    ))
+    .bind(&req.scenario)
+    .bind(env_id)
+    .bind(&req.simulator)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        env_id,
+        STREAM_FAMILY,
+        "simul8:control:scenario:activated",
+        &serde_json::json!({
+            "family": req.family,
+            "simulator": req.simulator,
+            "scenario": req.scenario,
+        }),
+    )
+    .await
+    .map_err(outbox_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    refresh_scenario_cache(&state, env_id, &req.simulator).await?;
+    Ok(Json(serde_json::json!({
+        "simulator": req.simulator,
+        "scenario": req.scenario,
+        "activated": true,
+    })))
+}
+
+/// `POST /v1/simulators/{simulator}/enable` and `disable`.
+///
+/// # Errors
+///
+/// 401/403 authorization, 502 database failure.
+pub async fn set_simulator_enabled(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+    Path(simulator): Path<String>,
+    enabled: bool,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let action = format!("{}:simulator:write", state.config.service_type);
+    sentin8::shield::runtime::require_policy(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new(&action),
+    )
+    .await?;
+
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let res = sqlx::query(&format!(
+        "UPDATE {}.simulators SET enabled = $1, updated_at = now() \
+         WHERE env_id = $2 AND simulator = $3",
+        state.config.schema
+    ))
+    .bind(enabled)
+    .bind(env_id)
+    .bind(&simulator)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    if res.rows_affected() == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("simulator '{simulator}' not found in this environment"),
+        ));
+    }
+    Ok(Json(serde_json::json!({ "simulator": simulator, "enabled": enabled })))
+}
+
+/// `GET /v1/runs` - the message log, newest first.
+///
+/// # Errors
+///
+/// 401/403 authorization, 502 database failure.
+pub async fn list_runs(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RunRecord>>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    let rows: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        Option<String>,
+        Value,
+        Value,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(&format!(
+        "SELECT id, env_id, simulator, scenario, request, response, outcome, created_at \
+         FROM (SELECT id, env_id, simulator, scenario, request, response, outcome, created_at \
+                     FROM {}.runs WHERE env_id = $1 \
+                    ORDER BY created_at DESC LIMIT 200) r",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = tx.commit().await;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, env_id, simulator, scenario, request, response, outcome, created_at)| {
+                    RunRecord {
+                        id,
+                        env_id,
+                        simulator,
+                        scenario,
+                        request,
+                        response,
+                        outcome,
+                        created_at,
+                    }
+                },
+            )
+            .collect(),
+    ))
+}
+
+// ── Admin UI surface ───────────────────────────────────────────────────────
+
+/// `GET /v1/admin/ui/{page}` - the family's SDUI page definitions.
+///
+/// # Errors
+///
+/// 401/403 authorization, 404 unknown page.
+pub async fn admin_ui_page(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+    Path(page): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let _env_id = resolve_env(&headers, &a)?;
+
+    let def = match page.as_str() {
+        "overview" => simul8_admin_ui::AdminUiPage::new(format!(
+            "{} Overview",
+            state.config.service_type
+        ))
+        .card(
+            "Simulator family",
+            "Each simulator answers the real outside party's wire protocol and is driven by \
+             a deterministic scenario. Enable a simulator for an environment, pick a scenario, \
+             and every simulated interaction is recorded in the message log.",
+        )
+        .policy_link(),
+        "simulators" => {
+            let resource = simul8_admin_ui::Resource::new(
+                "simulators",
+                "Simulators",
+                "/v1/admin/simulators",
+            )
+            .column("simulator", "Simulator", 200.0)
+            .column("family", "Family", 120.0)
+            .column("enabled", "Enabled", 90.0)
+            .column("active_scenario", "Scenario", 180.0)
+            .empty(
+                "No simulators",
+                "No simulator is registered for this family in this environment.",
+            );
+            simul8_admin_ui::AdminUiPage::new(format!(
+                "{} Simulators",
+                state.config.service_type
+            ))
+            .resource(&resource)
+            .policy_link()
+        }
+        "runs" => {
+            let resource = simul8_admin_ui::Resource::new("runs", "Message Log", "/v1/admin/runs")
+                .column("simulator", "Simulator", 180.0)
+                .column("outcome", "Outcome", 140.0)
+                .column_format("created_at", "When", "datetime", 180.0)
+                .empty(
+                    "No interactions",
+                    "No simulated interaction has been recorded in this environment yet.",
+                );
+            simul8_admin_ui::AdminUiPage::new(format!("{} Message Log", state.config.service_type))
+                .resource(&resource)
+                .policy_link()
+        }
+        other => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("no admin page named '{other}'"),
+            ))
+        }
+    };
+
+    Ok(Json(simul8_admin_ui::page_response(def)))
+}
+
+/// `GET /v1/admin/{resource}` - the rows the admin tables read.
+///
+/// # Errors
+///
+/// 401/403 authorization, 404 unknown resource, 502 database failure.
+pub async fn admin_rows(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+    Path(resource): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let resource = resource.replace('_', "-");
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+
+    let rows: Vec<Value> = match resource.as_str() {
+        "simulators" => {
+            sqlx::query_scalar(&format!(
+                "SELECT to_jsonb(t) FROM (SELECT id, simulator, family, enabled, active_scenario \
+                 FROM {}.simulators WHERE env_id = $1 ORDER BY family, simulator) t",
+                state.config.schema
+            ))
+            .bind(env_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        }
+        "runs" => {
+            sqlx::query_scalar(&format!(
+                "SELECT to_jsonb(t) FROM (SELECT id, simulator, scenario, outcome, \
+                 to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS') AS created_at \
+                 FROM {}.runs WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200) t",
+                state.config.schema
+            ))
+            .bind(env_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        }
+        other => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("no admin resource named '{other}'"),
+            ))
+        }
+    };
+    let _ = tx.commit().await;
+
+    Ok(Json(simul8_admin_ui::rows_response(rows)))
+}
+
+/// `POST /v1/reset` - reset this family's environment to its seeded state.
+///
+/// # Errors
+///
+/// 401/403 authorization, 502 database failure.
+pub async fn reset_env(
+    State(state): State<SimulatorState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let a = verify_caller(&state.workload_registry, &state.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &a)?;
+    let action = format!("{}:simulator:write", state.config.service_type);
+    sentin8::shield::runtime::require_policy(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new(&action),
+    )
+    .await?;
+
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    sqlx::query(&format!(
+        "DELETE FROM {}.runs WHERE env_id = $1",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(&format!(
+        "UPDATE {}.scenarios SET active = false, activated_at = NULL WHERE env_id = $1",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(&format!(
+        "UPDATE {}.simulators SET active_scenario = NULL, updated_at = now() WHERE env_id = $1",
+        state.config.schema
+    ))
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        env_id,
+        STREAM_FAMILY,
+        "simul8:control:environment:reset",
+        &serde_json::json!({ "service": state.config.service_type }),
+    )
+    .await
+    .map_err(outbox_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    Ok(Json(serde_json::json!({
+        "reset": true,
+        "service": state.config.service_type,
+        "env_id": env_id,
+    })))
+}
+
+/// The generic management routes every family service mounts.
+pub fn management_routes(
+    router: axum::Router<SimulatorState>,
+) -> axum::Router<SimulatorState> {
+    use axum::routing::{get, post};
+    router
+        .route("/v1/health", get(health))
+        .route("/v1/simulators", get(list_simulators))
+        .route("/v1/simulators/{simulator}/enable", post(enable_simulator))
+        .route(
+            "/v1/simulators/{simulator}/disable",
+            post(disable_simulator),
+        )
+        .route("/v1/scenarios/{id}/activate", post(activate_scenario))
+        .route("/v1/runs", get(list_runs))
+        .route("/v1/reset", post(reset_env))
+        .route("/v1/admin/ui/{page}", get(admin_ui_page))
+        .route("/v1/admin/{resource}", get(admin_rows))
+}
+
+/// `POST /v1/simulators/{simulator}/enable`.
+///
+/// # Errors
+///
+/// Propagates authorization or database failures.
+pub async fn enable_simulator(
+    state: State<SimulatorState>,
+    headers: HeaderMap,
+    simulator: Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    set_simulator_enabled(state, headers, simulator, true).await
+}
+
+/// `POST /v1/simulators/{simulator}/disable`.
+///
+/// # Errors
+///
+/// Propagates authorization or database failures.
+pub async fn disable_simulator(
+    state: State<SimulatorState>,
+    headers: HeaderMap,
+    simulator: Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    set_simulator_enabled(state, headers, simulator, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulator_config_keeps_family_identity() {
+        let cfg = SimulatorConfig::new(
+            "simul8:cards",
+            SimulatorFamily::Cards,
+            &["iso8583"],
+            "cards",
+        );
+        assert_eq!(cfg.family.service_type(), cfg.service_type);
+        assert_eq!(cfg.schema, "cards");
+    }
+}

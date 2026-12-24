@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+# SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+# SPDX-FileCopyrightText: Copyright Contributors to the Simul8:SDK
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "simul8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Simul8 namespace facade - every simul8 crate imports as simul8::{leaf}"
+
+[dependencies]
+uuid.workspace = true
+simul8-contracts.workspace = true
+simul8-admin-ui.workspace = true
+simul8-runtime.workspace = true

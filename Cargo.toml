@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+# SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+# SPDX-FileCopyrightText: Copyright Contributors to the Simul8:SDK
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+members = [
+    "facade",
+    "crates/contracts",
+    "crates/admin-ui",
+    "crates/runtime",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Simul8-dev/simul8-sdk"
+rust-version = "1.85"
+version = "1.0.0"
+
+[workspace.dependencies]
+# The platform shared plane, pinned by tag like every domain unit. The
+# runtime crate is the only member that needs it; contracts stay
+# dependency-light so a consumer can adopt the vocabularies alone.
+sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.13" }
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "compression-gzip", "limit"] }
+hyper = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-native-tls", "postgres", "uuid", "chrono", "json"] }
+
+simul8-contracts = { path = "crates/contracts" }
+simul8-admin-ui = { path = "crates/admin-ui" }
+simul8-runtime = { path = "crates/runtime" }
