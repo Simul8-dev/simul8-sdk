@@ -587,6 +587,16 @@ async fn opt_in_sse_epoch(
             let hit = event_type == "simul8:control:provider:configured"
                 && msg["payload"]["family"].as_str().map(|f| f == family).unwrap_or(false);
             if hit {
+                // The control record is the operator surface; the family's own
+                // enabled row is the gate authority. Carry the operator's
+                // switch across onto the rows this family gates.
+                if let Some(enabled) = msg["payload"]["enabled"].as_bool() {
+                    if let Err((status, m)) =
+                        set_family_enabled(state, env_id, enabled, true).await
+                    {
+                        tracing::debug!(%status, %m, "simul8: opt-in switch after provider:configured");
+                    }
+                }
                 if let Err((status, m)) = refresh_opt_in(state, env_id).await {
                     tracing::debug!(%status, %m, "simul8: opt-in refresh after provider:configured");
                 }
@@ -678,6 +688,13 @@ pub async fn refresh_opt_in(
         None => None,
     };
 
+    // The control-plane record is the operator's opt-in surface; when it
+    // exists its switch is authoritative for the family's gate rows. No record
+    // leaves the family's own rows untouched (the family endpoint owns them).
+    if let Some(cfg) = &parsed {
+        set_family_enabled(state, env_id, cfg.enabled, false).await?;
+    }
+
     let mut cache = state.opt_ins.write().await;
     match &parsed {
         Some(cfg) => {
@@ -688,6 +705,48 @@ pub async fn refresh_opt_in(
         }
     }
     Ok(parsed)
+}
+
+/// Set every simulator id this family owns to `enabled` in
+/// `{schema}.simulators`, under the tenant's RLS context.
+///
+/// The operator's switch lives on the control-plane record and is published as
+/// `simul8:control:provider:configured`; the interlock reads the family's own
+/// row, so this carries the switch onto the rows this family gates. Idempotent:
+/// a row is created when the environment has none yet.
+async fn set_family_enabled(
+    state: &SimulatorState,
+    env_id: Uuid,
+    enabled: bool,
+    overwrite: bool,
+) -> Result<(), (StatusCode, String)> {
+    let family = state.config.family.service_type().to_string();
+    let mut tx = begin_tenant_tx(&state.pool, env_id).await?;
+    // An explicit operator switch (`overwrite`) rewrites every row this family
+    // gates. A boot-time sync only seeds missing rows, so a per-simulator
+    // enable/disable made on the family survives a restart.
+    let on_conflict = if overwrite {
+        "DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()"
+    } else {
+        "DO NOTHING"
+    };
+    for simulator in state.config.simulators {
+        sqlx::query(&format!(
+            "INSERT INTO {}.simulators (env_id, family, simulator, enabled) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (env_id, simulator) {}",
+            state.config.schema, on_conflict
+        ))
+        .bind(env_id)
+        .bind(&family)
+        .bind(*simulator)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(())
 }
 
 // ── Management surface (shared by every family) ────────────────────────────
