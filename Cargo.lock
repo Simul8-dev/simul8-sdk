@@ -4748,6 +4748,7 @@ version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures-util",
  "sentin8",
  "serde",
  "serde_json",

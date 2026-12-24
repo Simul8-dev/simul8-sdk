@@ -483,6 +483,100 @@ pub async fn boot_load_opt_in(state: &SimulatorState, env_id: Option<Uuid>) {
     if let Err((status, msg)) = refresh_opt_in(state, env_id).await {
         tracing::warn!(%status, %msg, "simul8: opt-in not loaded at boot (control plane unreachable)");
     }
+    spawn_opt_in_watcher(state.clone(), Some(env_id));
+}
+
+/// The consumer group the opt-in watcher reads under.
+const OPT_IN_CONSUMER_GROUP: &str = "simul8-optin";
+
+/// Spawn the opt-in watcher (design §4.5): a direct Bus consumer on the
+/// `simul8` stream family that reloads this environment's opt-in cache when
+/// the control plane publishes `simul8:control:provider:configured`.
+///
+/// The enabled rows remain the gate authority; this keeps the display cache
+/// (`opt_in`/`active_opt_in`) in step with the control record. Best effort:
+/// a Bus outage or an unminted certificate only delays the cache refresh.
+pub fn spawn_opt_in_watcher(state: SimulatorState, env_id: Option<Uuid>) {
+    let Some(env_id) = env_id else {
+        return;
+    };
+    let bus_url = state.shell_config.sentin8_bus_url.clone();
+    let auth_issuer = state.shell_config.sentin8_auth_issuer.clone();
+    let service = state.config.service_type.to_string();
+    tokio::spawn(async move {
+        // BOOTDEAD-1: resolve the cert-presenting client inside the loop - a
+        // fresh boot can reach this before Acme has minted the identity.
+        let bus = loop {
+            match sentin8::bus::client::BusClient::for_workload(&bus_url, &auth_issuer, &service).await {
+                Ok(b) => break b,
+                Err(e) => {
+                    tracing::debug!(error = %e, %service, "simul8: opt-in watcher certificate not ready yet");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        };
+        loop {
+            opt_in_sse_epoch(&bus, &state, env_id).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+}
+
+/// One SSE epoch for the opt-in watcher: read the `simul8` family and reload
+/// the cache on a `provider:configured` change for this family.
+async fn opt_in_sse_epoch(
+    bus: &sentin8::bus::client::BusClient,
+    state: &SimulatorState,
+    env_id: Uuid,
+) {
+    use futures_util::StreamExt;
+    let resp = match bus.sse_consume(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(error = %e, "simul8: opt-in watcher SSE unavailable; retrying");
+            return;
+        }
+    };
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let family = serde_json::to_string(&state.config.family)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = match chunk_result {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(error = %e, "simul8: opt-in watcher stream error; reconnecting");
+                return;
+            }
+        };
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find("\n\n") {
+            let event_text = buffer[..pos].to_string();
+            buffer = buffer[pos + 2..].to_string();
+            let Some(data_line) = event_text.lines().find_map(|l| l.strip_prefix("data: ")) else {
+                continue;
+            };
+            let Ok(msg) = serde_json::from_str::<sentin8::bus::contracts::Message>(data_line) else {
+                continue;
+            };
+            let hit = msg.event_type == "simul8:control:provider:configured"
+                && msg
+                    .payload
+                    .get("family")
+                    .and_then(|v| v.as_str())
+                    .map(|f| f == family)
+                    .unwrap_or(false);
+            if hit {
+                if let Err((status, m)) = refresh_opt_in(state, env_id).await {
+                    tracing::debug!(%status, %m, "simul8: opt-in refresh after provider:configured");
+                }
+            }
+            let id = msg.message_id.clone();
+            let _ = bus.ack(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP, &id).await;
+        }
+    }
 }
 
 /// Refresh this environment's opt-in from the control plane and cache it.
