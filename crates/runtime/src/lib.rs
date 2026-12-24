@@ -321,13 +321,10 @@ pub async fn gate_protocol(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("simulator_disabled: no tenant context for this request ({simulator})"),
         ))?;
-    // The environment must have opted in (configured this family).
-    if active_opt_in(state, env).await.is_none() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("simulator_disabled: no provider configuration for this environment ({simulator})"),
-        ));
-    }
+    // The family's own `{schema}.simulators` row is the opt-in record the
+    // interlock trusts: the operator's adopt (`POST /v1/provider-config`)
+    // writes it, and `enabled` is the switch. No row, or `enabled = false` -
+    // the simulator refuses with `simulator_disabled` (design 4.5, invariant 2).
     ensure_enabled(state, env, simulator).await?;
     Ok(env)
 }
@@ -471,6 +468,21 @@ pub async fn opt_in(state: &SimulatorState, env_id: Uuid) -> Option<ProviderConf
 /// the simulator. `None` otherwise - the simulator does not answer.
 pub async fn active_opt_in(state: &SimulatorState, env_id: Uuid) -> Option<ProviderConfig> {
     opt_in(state, env_id).await.filter(ProviderConfig::is_active)
+}
+
+/// Load this service's protocol-environment opt-in at boot (design §4.5).
+///
+/// A family's protocol endpoints answer for the protocol environment
+/// (`SIMUL8_{FAMILY}_ENV_ID`); the cache holds the opt-in this family's
+/// `GET /v1/provider-config` and console read. A control-plane outage at boot
+/// is logged, never fatal: the family's enabled rows are the gate authority.
+pub async fn boot_load_opt_in(state: &SimulatorState, env_id: Option<Uuid>) {
+    let Some(env_id) = env_id else {
+        return;
+    };
+    if let Err((status, msg)) = refresh_opt_in(state, env_id).await {
+        tracing::warn!(%status, %msg, "simul8: opt-in not loaded at boot (control plane unreachable)");
+    }
 }
 
 /// Refresh this environment's opt-in from the control plane and cache it.
@@ -1066,23 +1078,44 @@ pub async fn configure_provider<S: HasSimulatorState>(
 
     let mut tx = begin_tenant_tx(&st.pool, env_id).await?;
     let family = st.config.family.service_type().to_string();
-    let row: (uuid::Uuid,) = sqlx::query_as(&format!(
-        "INSERT INTO {}.simulators (env_id, family, simulator, enabled) \
-         VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (env_id, simulator) DO UPDATE SET enabled = EXCLUDED.enabled, \
-             updated_at = now() \
-         RETURNING id",
-        st.config.schema
-    ))
-    .bind(env_id)
-    .bind(&family)
-    .bind(provider_kind)
-    .bind(enabled)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    // Adopting the simulator enables every simulator id this family owns: the
+    // gate checks the enabled row, and the operator configured the family, not
+    // one id out of many. (An operator who wants one id off calls
+    // `POST /v1/simulators/{id}/disable`.)
+    let mut rows: Vec<(uuid::Uuid, String)> = Vec::new();
+    for simulator in st.config.simulators {
+        let row: (uuid::Uuid, String) = sqlx::query_as(&format!(
+            "INSERT INTO {}.simulators (env_id, family, simulator, enabled) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (env_id, simulator) DO UPDATE SET enabled = EXCLUDED.enabled, \
+                 updated_at = now() \
+             RETURNING id, simulator",
+            st.config.schema
+        ))
+        .bind(env_id)
+        .bind(&family)
+        .bind(*simulator)
+        .bind(enabled)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        rows.push(row);
+    }
     let _ = tx.commit().await;
 
+    // The display/introspection cache is a read-side copy of the opt-in; refresh
+    // it from the control plane off the request path (a refresh failure is
+    // logged, never a refusal - the enabled rows above are the authority).
+    if let Err((status, msg)) = refresh_opt_in(st, env_id).await {
+        tracing::debug!(%status, %msg, "simul8: opt-in cache refresh after configure");
+    }
+
+    let configured: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(id, simulator)| {
+            serde_json::json!({ "id": id, "simulator": simulator, "enabled": enabled })
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "configured": true,
         "env_id": env_id,
@@ -1090,7 +1123,7 @@ pub async fn configure_provider<S: HasSimulatorState>(
         "provider_kind": provider_kind,
         "provider_config": provider_config,
         "enabled": enabled,
-        "id": row.0,
+        "simulators": configured,
     })))
 }
 
