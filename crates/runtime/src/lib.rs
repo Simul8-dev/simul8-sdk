@@ -583,9 +583,11 @@ async fn opt_in_sse_epoch(
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let event_type = msg["event_type"].as_str().unwrap_or("");
-            let hit = event_type == "simul8:control:provider:configured"
-                && msg["payload"]["family"].as_str().map(|f| f == family).unwrap_or(false);
+            let hit = provider_event_is_ours(
+                msg["event_type"].as_str().unwrap_or(""),
+                msg["payload"]["family"].as_str(),
+                &family,
+            );
             if hit {
                 // The control record is the operator surface; the family's own
                 // enabled row is the gate authority. Carry the operator's
@@ -707,6 +709,22 @@ pub async fn refresh_opt_in(
     Ok(parsed)
 }
 
+/// Whether a Bus message is this family's opt-in change: a
+/// `simul8:control:provider:configured` whose payload names the family.
+fn provider_event_is_ours(event_type: &str, payload_family: Option<&str>, ours: &str) -> bool {
+    event_type == "simul8:control:provider:configured" && payload_family == Some(ours)
+}
+
+/// The `ON CONFLICT` clause for a gate-row write: an explicit operator switch
+/// rewrites existing rows, a boot-time sync only seeds missing ones.
+fn opt_in_conflict_clause(overwrite: bool) -> &'static str {
+    if overwrite {
+        "DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()"
+    } else {
+        "DO NOTHING"
+    }
+}
+
 /// Set every simulator id this family owns to `enabled` in
 /// `{schema}.simulators`, under the tenant's RLS context.
 ///
@@ -725,11 +743,7 @@ async fn set_family_enabled(
     // An explicit operator switch (`overwrite`) rewrites every row this family
     // gates. A boot-time sync only seeds missing rows, so a per-simulator
     // enable/disable made on the family survives a restart.
-    let on_conflict = if overwrite {
-        "DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()"
-    } else {
-        "DO NOTHING"
-    };
+    let on_conflict = opt_in_conflict_clause(overwrite);
     for simulator in state.config.simulators {
         sqlx::query(&format!(
             "INSERT INTO {}.simulators (env_id, family, simulator, enabled) \
@@ -1376,5 +1390,35 @@ mod tests {
         );
         assert_eq!(cfg.family.service_type(), cfg.service_type);
         assert_eq!(cfg.schema, "cards");
+    }
+
+    #[test]
+    fn only_this_familys_provider_configured_is_ours() {
+        assert!(provider_event_is_ours(
+            "simul8:control:provider:configured",
+            Some("cards"),
+            "cards"
+        ));
+        assert!(!provider_event_is_ours(
+            "simul8:control:provider:configured",
+            Some("push"),
+            "cards"
+        ));
+        assert!(!provider_event_is_ours(
+            "simul8:control:scenario:activated",
+            Some("cards"),
+            "cards"
+        ));
+        assert!(!provider_event_is_ours(
+            "simul8:control:provider:configured",
+            None,
+            "cards"
+        ));
+    }
+
+    #[test]
+    fn an_operator_switch_overwrites_and_a_boot_seed_does_not() {
+        assert!(opt_in_conflict_clause(true).contains("DO UPDATE"));
+        assert_eq!(opt_in_conflict_clause(false), "DO NOTHING");
     }
 }
