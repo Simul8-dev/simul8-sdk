@@ -530,7 +530,15 @@ async fn opt_in_sse_epoch(
     env_id: Uuid,
 ) {
     use futures_util::StreamExt;
-    let resp = match bus.sse_consume(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP).await {
+    // The stream is ENV-SCOPED on the bus (`bus:{env}:simul8`): declaring the
+    // tenant env is what makes the environment's control-plane events visible.
+    // A consumer without the declaration reads its producing env's stream and
+    // never sees a tenant's provider:configured (the same tenancy the per-env
+    // fan-out already enforces).
+    let resp = match bus
+        .sse_consume_env(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP, Some(env_id))
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(error = %e, "simul8: opt-in watcher SSE unavailable; retrying");
@@ -558,23 +566,22 @@ async fn opt_in_sse_epoch(
             let Some(data_line) = event_text.lines().find_map(|l| l.strip_prefix("data: ")) else {
                 continue;
             };
-            let Ok(msg) = serde_json::from_str::<sentin8::bus::contracts::Message>(data_line) else {
-                continue;
+            let msg: Value = match serde_json::from_str(data_line) {
+                Ok(v) => v,
+                Err(_) => continue,
             };
-            let hit = msg.event_type == "simul8:control:provider:configured"
-                && msg
-                    .payload
-                    .get("family")
-                    .and_then(|v| v.as_str())
-                    .map(|f| f == family)
-                    .unwrap_or(false);
+            let event_type = msg["event_type"].as_str().unwrap_or("");
+            let hit = event_type == "simul8:control:provider:configured"
+                && msg["payload"]["family"].as_str().map(|f| f == family).unwrap_or(false);
             if hit {
                 if let Err((status, m)) = refresh_opt_in(state, env_id).await {
                     tracing::debug!(%status, %m, "simul8: opt-in refresh after provider:configured");
                 }
             }
-            let id = msg.message_id.clone();
-            let _ = bus.ack(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP, &id).await;
+            let message_id = msg["message_id"].as_str().unwrap_or("");
+            let _ = bus
+                .ack_env(STREAM_FAMILY, OPT_IN_CONSUMER_GROUP, message_id, Some(env_id))
+                .await;
         }
     }
 }
