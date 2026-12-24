@@ -82,6 +82,12 @@ pub enum SimulatorFamily {
     Payments,
     /// Identity verification, watchlist, collateral feed.
     Data,
+    /// Market data venue feeds, FIX venue/broker, OUCH and venue data feeds.
+    Markets,
+    /// Clearing house / CCP, crypto custodian, regulatory reporting portals.
+    Clearing,
+    /// Open-finance data recipient (FDX v6 / OBL).
+    Openbanking,
 }
 
 impl SimulatorFamily {
@@ -98,6 +104,9 @@ impl SimulatorFamily {
             Self::Cards => "simul8:cards",
             Self::Payments => "simul8:payments",
             Self::Data => "simul8:data",
+            Self::Markets => "simul8:markets",
+            Self::Clearing => "simul8:clearing",
+            Self::Openbanking => "simul8:openbanking",
         }
     }
 
@@ -114,6 +123,9 @@ impl SimulatorFamily {
             "cards" => Some(Self::Cards),
             "payments" => Some(Self::Payments),
             "data" => Some(Self::Data),
+            "markets" => Some(Self::Markets),
+            "clearing" => Some(Self::Clearing),
+            "openbanking" => Some(Self::Openbanking),
             _ => None,
         }
     }
@@ -342,7 +354,7 @@ mod tests {
 
     #[test]
     fn family_round_trips() {
-        for f in ["control", "mobile", "mail", "push", "pki", "identity", "cards", "payments", "data"] {
+        for f in ["control", "mobile", "mail", "push", "pki", "identity", "cards", "payments", "data", "markets", "clearing", "openbanking"] {
             let parsed = SimulatorFamily::parse(f).expect("family parses");
             assert_eq!(parsed.service_type(), format!("simul8:{f}"));
         }
