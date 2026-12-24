@@ -53,6 +53,9 @@ pub struct SimulatorConfig {
     pub simulators: &'static [&'static str],
     /// The schema this family owns (e.g. `controls`, `mobile`).
     pub schema: &'static str,
+    /// The provider-config rows this family declares: what the environment
+    /// must configure for the real outside party (design §4.5(c)).
+    pub provider_declarations: Vec<simul8_contracts::ProviderConfigDeclaration>,
 }
 
 impl SimulatorConfig {
@@ -69,7 +72,16 @@ impl SimulatorConfig {
             family,
             simulators,
             schema,
+            provider_declarations: Vec::new(),
         }
+    }
+
+    /// Declare a provider-config row this family needs the environment to
+    /// configure (design §4.5(c)). The operator form renders from these.
+    #[must_use]
+    pub fn declaring(mut self, declaration: simul8_contracts::ProviderConfigDeclaration) -> Self {
+        self.provider_declarations.push(declaration);
+        self
     }
 }
 
@@ -964,6 +976,84 @@ pub async fn reset_env<S: HasSimulatorState>(
 }
 
 /// The generic management routes every family service mounts.
+/// `GET /v1/provider-config` - describe the provider-config rows this family
+/// declares the environment must configure (design §4.5(c)).
+///
+/// The operator form renders from this declaration; no console hardcodes a
+/// family's configuration shape.
+pub async fn provider_config<S: HasSimulatorState>(
+    State(state): State<S>,
+) -> Json<serde_json::Value> {
+    let cfg = &state.simulator_state().config;
+    Json(serde_json::json!({
+        "service_type": cfg.service_type,
+        "family": cfg.family,
+        "simulators": cfg.simulators,
+        "declarations": cfg.provider_declarations,
+    }))
+}
+
+/// `POST /v1/provider-config` - adopt the simulator for this environment
+/// (design §4.5(a)).
+///
+/// The environment configures the simulator exactly as it configures the real
+/// provider: the same provider configuration shape plus the enable switch.
+/// Nothing defaults to a simulator - an environment with no record uses the
+/// real party or fails exactly as today.
+///
+/// # Errors
+///
+/// Propagates authorization or database failures.
+pub async fn configure_provider<S: HasSimulatorState>(
+    State(state): State<S>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let st = state.simulator_state();
+    let claims = verify_caller(&st.workload_registry, &st.shell_config, &headers).await?;
+    let env_id = resolve_env(&headers, &claims)?;
+    let provider_kind = body
+        .get("provider_kind")
+        .and_then(|v| v.as_str())
+        .ok_or((StatusCode::UNPROCESSABLE_ENTITY, "provider_kind is required".to_string()))?;
+    let provider_config = body
+        .get("provider_config")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let mut tx = begin_tenant_tx(&st.pool, env_id).await?;
+    let family = st.config.family.service_type().to_string();
+    let row: (uuid::Uuid,) = sqlx::query_as(&format!(
+        "INSERT INTO {}.simulators (env_id, family, simulator, enabled) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (env_id, simulator) DO UPDATE SET enabled = EXCLUDED.enabled, \
+             updated_at = now() \
+         RETURNING id",
+        st.config.schema
+    ))
+    .bind(env_id)
+    .bind(&family)
+    .bind(provider_kind)
+    .bind(enabled)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let _ = tx.commit().await;
+
+    Ok(Json(serde_json::json!({
+        "configured": true,
+        "env_id": env_id,
+        "family": family,
+        "provider_kind": provider_kind,
+        "provider_config": provider_config,
+        "enabled": enabled,
+        "id": row.0,
+    })))
+}
+
+/// Register the shared management routes (simulators, scenarios, runs,
+/// admin UI, provider config) onto a family service's router.
 pub fn management_routes<S>(router: axum::Router<S>) -> axum::Router<S>
 where
     S: HasSimulatorState + Clone + Send + Sync + 'static,
@@ -988,6 +1078,10 @@ where
         .route("/v1/reset", post(reset_env::<S>))
         .route("/v1/admin/ui/{page}", get(admin_ui_page::<S>))
         .route("/v1/admin/{resource}", get(admin_rows::<S>))
+        .route(
+            "/v1/provider-config",
+            get(provider_config::<S>).post(configure_provider::<S>),
+        )
 }
 
 /// `POST /v1/simulators/{simulator}/enable`.

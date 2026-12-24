@@ -259,6 +259,22 @@ impl ProviderConfig {
     }
 }
 
+/// One provider-config row a family declares: the shape and the destination
+/// the environment must configure for the real outside party, so the operator
+/// form is declared by the family and never hardcoded in a console.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderConfigDeclaration {
+    /// The provider kind the environment configures (e.g. `twilio`, `apns`).
+    pub provider_kind: String,
+    /// The configuration keys the provider row carries.
+    pub config_keys: Vec<String>,
+    /// The destination the operator points at the simulator's endpoint
+    /// (e.g. `post.gateways.gateway_url`, `push.providers.config.host`).
+    pub target: String,
+    /// A one-line description of what the environment is configuring.
+    pub description: String,
+}
+
 /// The error a simulator answers when it is not enabled in the environment.
 ///
 /// A disabled simulator refuses rather than pretending to succeed
