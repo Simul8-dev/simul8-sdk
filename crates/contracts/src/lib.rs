@@ -230,6 +230,35 @@ pub struct SeedRecord {
     pub row: serde_json::Value,
 }
 
+/// One environment's opt-in for one simulator family (design §4.5).
+///
+/// An environment adopts a simulator by configuring it the same way it
+/// configures the real outside party: the same provider configuration shape,
+/// plus the enable switch. An environment with no record uses the real party
+/// or fails exactly as today.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderConfig {
+    /// The owning environment.
+    pub env_id: Uuid,
+    /// The simulator family the record applies to.
+    pub family: SimulatorFamily,
+    /// The provider kind configured (e.g. `twilio`, `apns`, `acme_upstream`).
+    pub provider_kind: String,
+    /// The provider configuration the operator entered - the same shape the
+    /// environment already configures for the real provider.
+    pub provider_config: serde_json::Value,
+    /// Whether the simulator answers for this family in this environment.
+    pub enabled: bool,
+}
+
+impl ProviderConfig {
+    /// Whether the environment has opted in and the simulator should answer.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled
+    }
+}
+
 /// The error a simulator answers when it is not enabled in the environment.
 ///
 /// A disabled simulator refuses rather than pretending to succeed

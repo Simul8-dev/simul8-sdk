@@ -36,7 +36,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use simul8_contracts::{
-    ActivateScenarioRequest, RunRecord, Scenario, SimulatorFamily, SimulatorRecord, STREAM_FAMILY,
+    ActivateScenarioRequest, ProviderConfig, RunRecord, Scenario, SimulatorFamily, SimulatorRecord,
+    STREAM_FAMILY,
 };
 
 // ── Configuration ──────────────────────────────────────────────────────────
@@ -91,6 +92,9 @@ pub struct SimulatorState {
     pub admin: sentin8::shield::admin::SharedAdminState,
     /// The scenario cache, refreshed on activation (never on the request path).
     pub scenarios: Arc<tokio::sync::RwLock<HashMap<(Uuid, String), Scenario>>>,
+    /// The per-environment opt-in cache (design §4.5), refreshed from the
+    /// control plane - never a network call on the protocol request path.
+    pub opt_ins: Arc<tokio::sync::RwLock<HashMap<Uuid, ProviderConfig>>>,
 }
 
 impl sentin8::shield::admin::HasPolicyAdmin for SimulatorState {
@@ -380,6 +384,113 @@ pub async fn record_run(
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     Ok(id)
+}
+
+// ── Per-environment opt-in (design §4.5) ───────────────────────────────────
+
+/// The environment's opt-in for this family, from the cache.
+///
+/// `None` means the environment never configured this simulator: it reaches
+/// the real outside party or fails exactly as it does today.
+pub async fn opt_in(state: &SimulatorState, env_id: Uuid) -> Option<ProviderConfig> {
+    state.opt_ins.read().await.get(&env_id).cloned()
+}
+
+/// The environment's provider configuration when it has opted in AND enabled
+/// the simulator. `None` otherwise - the simulator does not answer.
+pub async fn active_opt_in(state: &SimulatorState, env_id: Uuid) -> Option<ProviderConfig> {
+    opt_in(state, env_id).await.filter(ProviderConfig::is_active)
+}
+
+/// Refresh this environment's opt-in from the control plane and cache it.
+///
+/// Called at boot and on a provider-config change. The control plane is not
+/// on the protocol request path: the cached record is what the handler reads.
+///
+/// # Errors
+///
+/// 502 when the control plane is unreachable, or a database failure.
+pub async fn refresh_opt_in(
+    state: &SimulatorState,
+    env_id: Uuid,
+) -> Result<Option<ProviderConfig>, (StatusCode, String)> {
+    let base = sentin8::config::Sentin8Config::from_env()
+        .platform_service_url(&state.pool, "simul8:control")
+        .await;
+    if base.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "simul8:control is not enrolled in this environment".to_string(),
+        ));
+    }
+
+    // Present this service's workload certificate: the control plane answers
+    // the fleet's own management API only to an enrolled workload.
+    let cert = sentin8::auth::m2m::ensure_workload_certificate(
+        &state.shell_config.sentin8_auth_issuer,
+        state.config.service_type,
+        &sentin8::auth::m2m::platform_ca_path(),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("workload certificate: {e}")))?;
+    let mtls = sentin8::middleware::mtls::MtlsConfig::new(&cert.ca_cert_path, &cert.cert_path, &cert.key_path);
+    let client = sentin8::middleware::mtls::build_mtls_client(&mtls)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("mTLS client: {e}")))?;
+
+    let resp = client
+        .get(format!("{base}/v1/provider-configs"))
+        .header("x-sentin8-target-env-id", env_id.to_string())
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("control plane: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("control plane refused the opt-in read: {status}"),
+        ));
+    }
+    let rows: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("control plane response: {e}")))?;
+
+    let wanted = serde_json::to_string(&state.config.family)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let row = rows.into_iter().find(|row| {
+        row.get("family")
+            .and_then(|f| f.as_str())
+            .map(|f| f == wanted)
+            .unwrap_or(false)
+    });
+
+    let parsed = match row {
+        Some(row) => Some(ProviderConfig {
+            env_id,
+            family: state.config.family,
+            provider_kind: row
+                .get("provider_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            provider_config: row.get("provider_config").cloned().unwrap_or(Value::Null),
+            enabled: row.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        }),
+        None => None,
+    };
+
+    let mut cache = state.opt_ins.write().await;
+    match &parsed {
+        Some(cfg) => {
+            cache.insert(env_id, cfg.clone());
+        }
+        None => {
+            cache.remove(&env_id);
+        }
+    }
+    Ok(parsed)
 }
 
 // ── Management surface (shared by every family) ────────────────────────────
