@@ -304,20 +304,32 @@ pub async fn ensure_enabled(
 /// simulator is disabled.
 pub async fn gate_protocol(
     state: &SimulatorState,
-    env_id: Uuid,
+    env_id: Option<Uuid>,
+    headers: &HeaderMap,
     simulator: &str,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<Uuid, (StatusCode, String)> {
+    // Resolve the tenant from the static protocol environment or the
+    // Sentin8:TLS-injected header. No tenant = fail closed, never fail open.
+    let env = env_id
+        .or_else(|| {
+            headers
+                .get("x-sentin8-env-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        })
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("simulator_disabled: no tenant context for this request ({simulator})"),
+        ))?;
     // The environment must have opted in (configured this family).
-    match active_opt_in(state, env_id).await {
-        Some(_) => {}
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("simulator_disabled: no provider configuration for this environment ({simulator})"),
-            ));
-        }
+    if active_opt_in(state, env).await.is_none() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("simulator_disabled: no provider configuration for this environment ({simulator})"),
+        ));
     }
-    ensure_enabled(state, env_id, simulator).await
+    ensure_enabled(state, env, simulator).await?;
+    Ok(env)
 }
 
 /// The scenario currently active for one simulator in one environment.
