@@ -517,7 +517,7 @@ pub fn spawn_opt_in_watcher(state: SimulatorState, env_id: Option<Uuid>) {
     let auth_issuer = state.shell_config.sentin8_auth_issuer.clone();
     let service = state.config.service_type.to_string();
     tokio::spawn(async move {
-        // BOOTDEAD-1: resolve the cert-presenting client inside the loop - a
+        // resolve the cert-presenting client inside the loop - a
         // fresh boot can reach this before Acme has minted the identity.
         let bus = loop {
             match sentin8::bus::client::BusClient::for_workload(&bus_url, &auth_issuer, &service).await {
